@@ -1,0 +1,3 @@
+rtmlib
+onnxruntime-gpu[cuda,cudnn]
+opencv-python==4.10.0.84  # GUI build (not opencv-python-headless) so cv2.imshow works
