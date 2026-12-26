@@ -6,21 +6,55 @@ from pathlib import Path
 
 import bpy
 import numpy as np
-from mathutils import Vector
+from mathutils import Quaternion, Vector
 
 
 ROOT = Path(__file__).resolve().parent
 
 RES_X = 120
 RES_Y = 190
-HFOV = math.radians(60)
-TARGET = Vector((0.0, 0.0, 0.9))
+NUM_CAMERAS = 3
+CENTER = Vector((0.0, 0.0, 0.9))  # pelvis height, aim base point
 
-CAMERAS = [
-    (0.0, 3.0, 1.2),
-    (2.4, 1.8, 1.4),
-    (-2.4, 1.8, 1.4),
-]
+
+def sample_camera_specs():
+    """Random rig for one sequence, front hemisphere only (no 360 wrap).
+
+    Azimuth within +/-115 deg of +Y, distance 1.2-3.5 m, height
+    0.15-2.1 m (so low cameras look up and high cameras look down).
+    The most frontal camera keeps a near-centred aim; the others aim
+    off-centre (head / pelvis / legs / sideways), so some views see
+    only part of the body. Random roll on every camera.
+
+    Returns (hfov_rad, [(position, target, roll), ...]).
+    """
+    hfov = math.radians(random.uniform(45.0, 75.0))
+
+    azimuths = [random.uniform(-115.0, 115.0) for _ in range(NUM_CAMERAS)]
+    for _ in range(100):  # enforce angular separation
+        if all(abs(azimuths[i] - azimuths[j]) >= 30.0
+               for i in range(NUM_CAMERAS) for j in range(i + 1, NUM_CAMERAS)):
+            break
+        azimuths = [random.uniform(-115.0, 115.0) for _ in range(NUM_CAMERAS)]
+
+    frontal = min(range(NUM_CAMERAS), key=lambda i: abs(azimuths[i]))
+    specs = []
+    for i, az_deg in enumerate(azimuths):
+        a = math.radians(az_deg)
+        r = math.exp(random.uniform(math.log(1.2), math.log(3.5)))
+        pos = Vector((r * math.sin(a), r * math.cos(a),
+                      random.uniform(0.15, 2.1)))
+        if i == frontal:
+            off = Vector((random.uniform(-0.15, 0.15),
+                          random.uniform(-0.15, 0.15),
+                          random.uniform(-0.20, 0.20)))
+        else:
+            off = Vector((random.uniform(-0.40, 0.40),
+                          random.uniform(-0.30, 0.30),
+                          random.uniform(-0.55, 0.35)))
+        specs.append((pos, CENTER + off, random.uniform(-0.45, 0.45)))
+
+    return hfov, specs
 
 POINTS = [
     9120, 9448, 9929, 6, 616,
@@ -52,7 +86,17 @@ def parse_args():
     p.add_argument("--out", type=Path, default=ROOT / "data")
     p.add_argument("--step", type=int, default=1)
     p.add_argument("--max-frames", type=int, default=0)
+    p.add_argument("--repeats", type=int, default=1,
+                   help="camera combinations per sequence (each repeat "
+                        "re-samples the rig; joints are evaluated once)")
     p.add_argument("--seed", type=int, default=0)
+
+    p.add_argument("--direct", action="store_true",
+                   help="no rendering: project 3D joints to 2D")
+    p.add_argument("--noise", type=float, default=1.5,
+                   help="2D jitter in pixels (--direct)")
+    p.add_argument("--drop", type=float, default=0.03,
+                   help="chance a joint is missed (--direct)")
 
     return p.parse_args(argv)
 
@@ -134,25 +178,21 @@ def setup_world(hdris):
     bpy.context.scene.collection.objects.link(obj)
 
 
-def add_cameras():
+def add_cameras(specs, hfov):
     cams = []
 
-    for i, pos in enumerate(CAMERAS):
+    for i, (pos, target, roll) in enumerate(specs):
         data = bpy.data.cameras.new(f"cam{i}")
-        data.angle = HFOV
+        data.angle = hfov
 
         cam = bpy.data.objects.new(f"cam{i}", data)
+        cam.location = pos
 
-        loc = Vector(pos) + Vector([
-            random.uniform(-0.15, 0.15)
-            for _ in range(3)
-        ])
-
-        cam.location = loc
-
-        cam.rotation_euler = (
-            TARGET - loc
-        ).to_track_quat("-Z", "Y").to_euler()
+        quat = (target - pos).to_track_quat("-Z", "Y")
+        if roll:
+            # Roll about the camera's own forward (-Z) axis.
+            quat = quat @ Quaternion(Vector((0.0, 0.0, 1.0)), roll)
+        cam.rotation_euler = quat.to_euler()
 
         bpy.context.scene.collection.objects.link(cam)
         cams.append(cam)
@@ -295,28 +335,97 @@ def dress(body):
         )
 
 
-def render_sequence(path, hdris, args):
-    out = args.out / path.stem
+def project_points(joints, c2w, focal, noise, drop):
+    """Fake 2D detections from 3D joints. Returns keypoints, scores, valid."""
+    T, J = joints.shape[:2]
+    keypoints = np.zeros((len(c2w), T, J, 2), np.float32)
+    scores = np.zeros((len(c2w), T, J), np.float32)
 
-    # Skip if the sequence folder already exists.
-    if out.exists():
+    for v, pose in enumerate(c2w):
+        # World -> Blender camera space (looks along -Z, +Y up)
+        local = (joints - pose[:3, 3]) @ pose[:3, :3]
+        depth = np.maximum(-local[..., 2], 1e-6)
+        uv = np.stack([
+            RES_X / 2 + focal * local[..., 0] / depth,
+            RES_Y / 2 - focal * local[..., 1] / depth,
+        ], axis=-1)
+
+        seen = (
+            (local[..., 2] < 0)
+            & (uv[..., 0] >= 0) & (uv[..., 0] < RES_X)
+            & (uv[..., 1] >= 0) & (uv[..., 1] < RES_Y)
+        )
+
+        error = np.random.normal(0, noise, uv.shape)
+        outlier = np.random.random((T, J)) < 0.01
+        error[outlier] *= 8
+        conf = np.random.uniform(0.6, 0.95, (T, J))
+        conf[outlier] *= 0.4
+        conf[~seen | (np.random.random((T, J)) < drop)] = 0
+
+        keypoints[v] = np.where(conf[..., None] > 0, uv + error, 0)
+        scores[v] = conf
+
+    return keypoints, scores, np.any(scores > 0, axis=-1)
+
+
+def remove_cameras(cams):
+    """Delete a repeat's camera objects and their datablocks."""
+    for cam in cams:
+        data = cam.data
+        bpy.data.objects.remove(cam, do_unlink=True)
+        if data.users == 0:
+            bpy.data.cameras.remove(data)
+
+
+def place_holder(scene, arm, holder, frame, offset, radius):
+    """Set ``frame`` and apply the clamped pelvis-centering offset.
+
+    Returns the updated offset (stateful across frames: the offset is
+    only adjusted when the pelvis drifts beyond ``radius``).
+    """
+    scene.frame_set(frame)
+
+    holder.location = (0, 0, 0)
+    bpy.context.view_layer.update()
+
+    pelvis = (arm.matrix_world @ arm.pose.bones["pelvis"].head).xy
+
+    if offset is None:
+        offset = -pelvis
+
+    pos = pelvis + offset
+
+    if pos.length > radius:
+        offset -= pos * (1 - radius / pos.length)
+
+    holder.location = (offset.x, offset.y, 0)
+    bpy.context.view_layer.update()
+
+    return offset
+
+
+def render_sequence(path, hdris, args):
+    # One output folder per camera combination. repeats == 1 keeps
+    # the historical plain-stem name so existing datasets match.
+    outs = (
+        [args.out / path.stem]
+        if args.repeats == 1
+        else [args.out / f"{path.stem}_cam{r}" for r in range(args.repeats)]
+    )
+
+    # Skip only when every repeat is already generated (resumable).
+    if all(o.exists() for o in outs):
         print(
-            f"SKIP: {path.name} (output folder already exists)",
+            f"SKIP: {path.name} (all {len(outs)} output folders exist)",
             flush=True
         )
         return
 
-    print(f"NEW DATASET: {path.name}", flush=True)
+    print(f"NEW DATASET: {path.name} x{len(outs)}", flush=True)
 
     # Remove default cube and any leftover objects.
     clear_scene()
-
-    # Create output directories.
-    for v in range(len(CAMERAS)):
-        (out / f"view{v}").mkdir(
-            parents=True,
-            exist_ok=True
-        )
 
     arm, body = load_animation(path)
 
@@ -372,22 +481,24 @@ def render_sequence(path, hdris, args):
 
     print(
         f"\n{path.name}: {len(frames)} frames, "
-        f"{len(CAMERAS)} cameras",
+        f"{NUM_CAMERAS} cameras",
         flush=True
     )
 
-    dress(body)
+    if not args.direct:
+        dress(body)
 
     holder = bpy.data.objects.new("holder", None)
     scene.collection.objects.link(holder)
 
     arm.parent = holder
 
-    setup_world(hdris)
-    cams = add_cameras()
-    setup_render()
+    if not args.direct:
+        setup_world(hdris)
+        setup_render()
 
-    # Ground truth joints.
+    # Pass 1: evaluate ground-truth joints once. Camera rigs do not
+    # affect them, so every repeat reuses this same array.
     joints = np.zeros(
         (len(frames), 23, 3),
         np.float32
@@ -395,34 +506,10 @@ def render_sequence(path, hdris, args):
 
     offset = None
 
-    # Process every frame.
     for t, frame in enumerate(frames):
-        scene.frame_set(frame)
-
-        holder.location = (0, 0, 0)
-        bpy.context.view_layer.update()
-
-        pelvis = (
-            arm.matrix_world @ bones["pelvis"].head
-        ).xy
-
-        if offset is None:
-            offset = -pelvis
-
-        pos = pelvis + offset
-
-        if pos.length > args.radius:
-            offset -= pos * (
-                1 - args.radius / pos.length
-            )
-
-        holder.location = (
-            offset.x,
-            offset.y,
-            0
+        offset = place_holder(
+            scene, arm, holder, frame, offset, args.radius
         )
-
-        bpy.context.view_layer.update()
 
         # Evaluate the deformed mesh.
         depsgraph = bpy.context.evaluated_depsgraph_get()
@@ -439,47 +526,95 @@ def render_sequence(path, hdris, args):
                     @ mesh.data.vertices[point].co
                 )
 
-        # Render all three cameras.
-        for v, cam in enumerate(cams):
-            scene.camera = cam
-
-            output = out / f"view{v}" / f"{t:06d}.png"
-            scene.render.filepath = str(output)
-
-            bpy.ops.render.render(write_still=True)
-
         if (t + 1) % 10 == 0 or t == len(frames) - 1:
             print(
-                f"  Progress: {t + 1}/{len(frames)} "
+                f"  Joints: {t + 1}/{len(frames)} "
                 f"({100 * (t + 1) / len(frames):.1f}%)",
                 flush=True
             )
 
-    # Camera intrinsics.
-    focal = (
-        (RES_X / 2) / math.tan(HFOV / 2)
-    )
+    # Pass 2: one output folder per camera combination.
+    for rep, out in enumerate(outs):
+        if out.exists():
+            print(
+                f"SKIP: {out.name} (output folder already exists)",
+                flush=True
+            )
+            continue
 
-    np.save(out / "joints3d.npy", joints)
-    print("  Saved joints3d.npy", flush=True)
+        print(
+            f"\n{path.name} cam {rep + 1}/{len(outs)} -> {out.name}",
+            flush=True
+        )
 
-    np.savez(
-        out / "cameras.npz",
-        K=np.array([
-            [focal, 0, RES_X / 2],
-            [0, focal, RES_Y / 2],
-            [0, 0, 1]
-        ]),
-        cam_to_world=np.array([
-            np.array(c.matrix_world)
-            for c in cams
-        ])
-    )
+        out.mkdir(parents=True, exist_ok=True)
+        for v in range(0 if args.direct else NUM_CAMERAS):
+            (out / f"view{v}").mkdir(
+                parents=True,
+                exist_ok=True
+            )
 
-    print("  Saved cameras.npz", flush=True)
+        hfov, specs = sample_camera_specs()
+        cams = add_cameras(specs, hfov)
+        focal = (RES_X / 2) / math.tan(hfov / 2)
+
+        if args.direct:
+            keypoints, scores, valid = project_points(
+                joints,
+                np.array([np.array(c.matrix_world) for c in cams]),
+                focal, args.noise, args.drop,
+            )
+            np.savez_compressed(
+                out / "points2d.npz",
+                keypoints=keypoints, scores=scores, valid=valid,
+            )
+            print("  Saved points2d.npz", flush=True)
+        else:
+            # Re-place the holder from a fresh offset so each
+            # repeat renders the same trajectory as pass 1.
+            offset = None
+            for t, frame in enumerate(frames):
+                offset = place_holder(
+                    scene, arm, holder, frame, offset, args.radius
+                )
+
+                for v, cam in enumerate(cams):
+                    scene.camera = cam
+
+                    output = out / f"view{v}" / f"{t:06d}.png"
+                    scene.render.filepath = str(output)
+
+                    bpy.ops.render.render(write_still=True)
+
+                if (t + 1) % 10 == 0 or t == len(frames) - 1:
+                    print(
+                        f"  Render: {t + 1}/{len(frames)} "
+                        f"({100 * (t + 1) / len(frames):.1f}%)",
+                        flush=True
+                    )
+
+        np.save(out / "joints3d.npy", joints)
+        print("  Saved joints3d.npy", flush=True)
+
+        np.savez(
+            out / "cameras.npz",
+            K=np.array([
+                [focal, 0, RES_X / 2],
+                [0, focal, RES_Y / 2],
+                [0, 0, 1]
+            ]),
+            cam_to_world=np.array([
+                np.array(c.matrix_world)
+                for c in cams
+            ])
+        )
+
+        print("  Saved cameras.npz", flush=True)
+
+        remove_cameras(cams)
 
     print(
-        f"DONE {path.name}: {len(frames)} frames",
+        f"DONE {path.name}: {len(frames)} frames x {len(outs)} camera sets",
         flush=True
     )
 
@@ -495,6 +630,9 @@ def main():
 
     if args.limit < 0:
         raise SystemExit("--limit cannot be negative")
+
+    if args.repeats < 1:
+        raise SystemExit("--repeats must be at least 1")
 
     args.out = args.out.resolve()
 

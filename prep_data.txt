@@ -1,0 +1,17 @@
+.\run_render.bat --direct --limit 99999 --out data_direct --step 10 --repeats 10
+.\run_render.bat --limit 2 --out data
+
+python calibrate.py --ref <seq-folder> --still 0.2 --level-wait 3
+
+python train.py --data data_direct
+python train.py --data data --no-augment
+
+
+python calibrate.py --ref data/78_32_stageii --cams 0 1 2 --still 0.2 --level-wait 3
+
+python visualize.py --data rig\my_rig
+python visualize.py --data data --calib rig\my_rig
+python visualize.py --data data --calib rig\my_rig --triangulate
+python visualize.py --data rig\my_rig --triangulate
+
+

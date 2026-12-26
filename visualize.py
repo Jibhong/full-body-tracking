@@ -28,6 +28,12 @@ from dataset import (
     PELVIS_RIGHT_HIP,
 )
 
+from triangulate import (
+    pelvis_center,
+    triangulate_pose,
+    triangulate_sequence,
+)
+
 from model import MultiViewPoseNet
 
 from image_to_point import (
@@ -242,6 +248,32 @@ def adjust_intrinsics(
     result[1, 2] = (result[1, 2] - y0) * scale_y
 
     return result
+
+
+BASE_WIDTH = 640
+BASE_HEIGHT = 480
+
+
+def undistort_to_base(frame, k, dist):
+    """Centre-crop + resize to 640x480, then undistort with K/dist.
+
+    Calibration (calibrate.py) works in exactly these 640x480
+    centre-crop coordinates, so this makes live frames match the
+    calibration regardless of the sensor resolution the driver
+    actually returns. Returns (image, K) in undistorted 640x480
+    coordinates; K is unchanged when dist is None or all zero.
+    """
+    h, w = frame.shape[:2]
+    cw, ch = min(w, round(h * BASE_WIDTH / BASE_HEIGHT)), \
+        min(h, round(w * BASE_HEIGHT / BASE_WIDTH))
+    x, y = (w - cw) // 2, (h - ch) // 2
+    img = cv2.resize(frame[y:y + ch, x:x + cw], (BASE_WIDTH, BASE_HEIGHT),
+                     interpolation=cv2.INTER_AREA)
+    if dist is None or not np.any(dist):
+        return img, k.copy()
+    k_new, _ = cv2.getOptimalNewCameraMatrix(
+        k, dist, (BASE_WIDTH, BASE_HEIGHT), alpha=0)
+    return cv2.undistort(img, k, dist, None, k_new), k_new
 
 
 def make_live_ray_features(
@@ -551,8 +583,9 @@ class PoseGLWidget(OpenGLFrame):
         if points.shape != (NUM_JOINTS, 3):
             return
 
-        if not np.isfinite(points).all():
-            return
+        # Triangulation leaves joints seen in <2 views as NaN; draw
+        # the rest of the skeleton instead of nothing.
+        finite = np.isfinite(points).all(axis=1)
 
         glColor3f(*color)
 
@@ -560,9 +593,9 @@ class PoseGLWidget(OpenGLFrame):
         glBegin(GL_LINES)
 
         for a, b in EDGES:
-
-            glVertex3fv(points[a])
-            glVertex3fv(points[b])
+            if finite[a] and finite[b]:
+                glVertex3fv(points[a])
+                glVertex3fv(points[b])
 
         glEnd()
 
@@ -571,8 +604,9 @@ class PoseGLWidget(OpenGLFrame):
 
         glBegin(GL_POINTS)
 
-        for point in points:
-            glVertex3fv(point)
+        for point, is_finite in zip(points, finite):
+            if is_finite:
+                glVertex3fv(point)
 
         glEnd()
 
@@ -668,7 +702,11 @@ class PoseViewer:
         batch_size=256,
         max_frames=0,
         image_cache_size=60,
+        calib_path=None,
+        triangulate=False,
     ):
+
+        self.triangulate = triangulate
 
         self.root = root
         self.root.title("Multi-view 3D Pose Viewer")
@@ -708,6 +746,14 @@ class PoseViewer:
 
         self.camera_k = None
         self.camera_c2w = None
+
+        # Live calibration, decoupled from any loaded sequence:
+        # loaded via --calib (or a calibration-only folder) and used
+        # by live mode. Falls back to the loaded sequence's cameras
+        # only when no explicit calibration was loaded.
+        self.calib_path = None
+        self.live_k = None
+        self.live_dist = None
 
         self.frame_count = 0
         self.frame_index = 0
@@ -786,6 +832,9 @@ class PoseViewer:
         self.available_cameras = []
 
         self._build_ui()
+
+        if calib_path:
+            self.load_calibration(Path(calib_path))
 
         self._load_model()
         self._load_pose_model()
@@ -1280,10 +1329,49 @@ class PoseViewer:
         )
 
     # =========================================================
+    # Live calibration (independent of sequences)
+    # =========================================================
+
+    def load_calibration(self, path: Path):
+        """Load cameras.npz (K_views / K, dist_views, cam_to_world).
+
+        Sets the intrinsics/extrinsics live mode uses. Works without
+        any sequence: a calibration folder has no view images, so
+        loading it as a sequence would produce empty predictions.
+        """
+        cam = np.load(path / "cameras.npz")
+        if "cam_to_world" not in cam.files:
+            raise ValueError(f"{path}: cameras.npz has no cam_to_world")
+        self.calib_path = path
+        self.live_k = (
+            cam["K_views"].astype(np.float32)
+            if "K_views" in cam.files
+            else np.stack([cam["K"].astype(np.float32)] * NUM_VIEWS)
+        )
+        self.live_dist = (
+            cam["dist_views"].astype(np.float32)
+            if "dist_views" in cam.files
+            else None
+        )
+        self.camera_k = self.live_k[0]
+        self.camera_c2w = cam["cam_to_world"].astype(np.float32)
+        self.status.config(text=f"Calibration loaded: {path.name}")
+
+    # =========================================================
     # Models
     # =========================================================
 
     def _load_model(self):
+
+        if self.triangulate:
+            # 3D comes from classical triangulation of the 2D
+            # detections; no trained checkpoint is needed.
+            self.model = None
+            self.status.config(
+                text="Triangulation mode: 2D detections only, "
+                     "no 3D checkpoint."
+            )
+            return
 
         path = Path(self.checkpoint_path)
 
@@ -1493,11 +1581,15 @@ class PoseViewer:
         if self.loading:
             return
 
-        if self.model is None or self.pose_model is None:
+        if self.pose_model is None or (
+            not self.triangulate and self.model is None
+        ):
 
             messagebox.showwarning(
                 "Models required",
-                "Both the 2D pose model and 3D checkpoint are required.",
+                "The 2D pose model is required"
+                + ("" if self.triangulate
+                    else " and a 3D checkpoint is required."),
             )
 
             return
@@ -1549,9 +1641,15 @@ class PoseViewer:
                 path / "cameras.npz"
             )
 
-            k = cameras["K"].astype(
-                np.float32
-            )
+            # Per-view intrinsics (rig calibrations store K_views;
+            # rendered sequences share one K for all views).
+            if "K_views" in cameras.files:
+                Ks = cameras["K_views"].astype(np.float32)
+            else:
+                Ks = np.stack(
+                    [cameras["K"].astype(np.float32)] * NUM_VIEWS
+                )
+            k = Ks[0]
 
             c2w = cameras["cam_to_world"].astype(
                 np.float32
@@ -1573,8 +1671,8 @@ class PoseViewer:
                     f"Expected 3 camera transforms, got {c2w.shape}"
                 )
 
-            if k.shape != (3, 3):
-                raise ValueError(f"Unexpected K shape: {k.shape}")
+            if Ks.shape != (NUM_VIEWS, 3, 3):
+                raise ValueError(f"Unexpected K shape: {Ks.shape}")
 
             frame_count = len(joints)
 
@@ -1587,6 +1685,16 @@ class PoseViewer:
 
             if frame_count == 0:
                 raise ValueError("Sequence contains no frames.")
+
+            if not any(
+                (path / f"view{v}" / f"000000.png").exists()
+                for v in range(NUM_VIEWS)
+            ):
+                raise ValueError(
+                    f"{path} has no view images (calibration-only "
+                    "folder? use --calib instead of loading it as "
+                    "a sequence)."
+                )
 
             keypoints = np.zeros(
                 (NUM_VIEWS, frame_count, NUM_JOINTS, 2),
@@ -1679,15 +1787,19 @@ class PoseViewer:
                     )
 
             # -------------------------------------------------
-            # Camera ray features
+            # Camera ray features (model input only)
             # -------------------------------------------------
 
-            features = make_ray_features(
-                keypoints,
-                scores,
-                valid,
-                k,
-                c2w,
+            features = (
+                make_ray_features(
+                    keypoints,
+                    scores,
+                    valid,
+                    k,
+                    c2w,
+                )
+                if not self.triangulate
+                else None
             )
 
             # -------------------------------------------------
@@ -1705,53 +1817,72 @@ class PoseViewer:
             )
 
             # -------------------------------------------------
-            # Batched 3D inference
+            # 3D: classical triangulation, or batched model inference
             # -------------------------------------------------
 
-            outputs = []
+            tri_ok = None
 
-            with torch.inference_mode():
+            if self.triangulate:
+                prediction, tri_ok = triangulate_sequence(
+                    keypoints[:, :frame_count],
+                    scores[:, :frame_count],
+                    valid[:, :frame_count],
+                    Ks,
+                    c2w,
+                    threshold=self.threshold,
+                )
+                self.worker_queue.put(
+                    (
+                        "progress",
+                        f"Triangulated {frame_count} frames "
+                        f"({tri_ok.mean() * 100:.1f}% of joints)",
+                    )
+                )
+            else:
+                outputs = []
 
-                for start in range(
-                    0,
-                    frame_count,
-                    self.batch_size,
-                ):
+                with torch.inference_mode():
 
-                    end = min(
-                        start + self.batch_size,
+                    for start in range(
+                        0,
                         frame_count,
-                    )
+                        self.batch_size,
+                    ):
 
-                    batch = torch.from_numpy(
-                        np.ascontiguousarray(
-                            features[start:end]
+                        end = min(
+                            start + self.batch_size,
+                            frame_count,
                         )
-                    ).to(
-                        self.device,
-                        non_blocking=True,
-                    )
 
-                    prediction = self.model(batch)
-
-                    outputs.append(
-                        prediction.cpu().numpy()
-                    )
-
-                    del batch
-                    del prediction
-
-                    self.worker_queue.put(
-                        (
-                            "progress",
-                            f"3D inference: {end}/{frame_count} frames"
+                        batch = torch.from_numpy(
+                            np.ascontiguousarray(
+                                features[start:end]
+                            )
+                        ).to(
+                            self.device,
+                            non_blocking=True,
                         )
-                    )
 
-            prediction = np.concatenate(
-                outputs,
-                axis=0,
-            )
+                        prediction = self.model(batch)
+
+                        outputs.append(
+                            prediction.cpu().numpy()
+                        )
+
+                        del batch
+                        del prediction
+
+                        self.worker_queue.put(
+                            (
+                                "progress",
+                                f"3D inference: {end}/{frame_count} frames"
+                            )
+                        )
+
+                prediction = np.concatenate(
+                    outputs,
+                    axis=0,
+                )
 
             self.worker_queue.put(
                 (
@@ -1764,6 +1895,8 @@ class PoseViewer:
                         "scores": scores,
                         "valid": valid,
                         "K": k,
+                        "Ks": Ks,
+                        "tri_ok": tri_ok,
                         "c2w": c2w,
                         "frame_count": frame_count,
                     },
@@ -1848,13 +1981,26 @@ class PoseViewer:
 
         self.prediction = data["prediction"]
         self.target = data["target"]
+        self.tri_ok = data.get("tri_ok")
 
         self.keypoints = data["keypoints"]
         self.scores = data["scores"]
         self.valid = data["valid"]
 
-        self.camera_k = data["K"]
-        self.camera_c2w = data["c2w"]
+        # Only fall back to the sequence's calibration when no explicit
+        # --calib was loaded; otherwise live mode must keep using the
+        # real rig (a sequence's synthetic K would corrupt every ray).
+        if self.calib_path is None:
+            cam = np.load(self.sequence_path / "cameras.npz")
+            self.live_k = (cam["K_views"].astype(np.float32)
+                           if "K_views" in cam.files
+                           else np.stack([cam["K"].astype(np.float32)] * NUM_VIEWS))
+            self.live_dist = (
+                cam["dist_views"].astype(np.float32)
+                if "dist_views" in cam.files else None
+            )
+            self.camera_c2w = data["c2w"]
+            self.camera_k = data["K"]
         self.joints3d = data["joints"]
 
         self.frame_count = data["frame_count"]
@@ -1869,21 +2015,33 @@ class PoseViewer:
             to=max(0, self.frame_count - 1)
         )
 
-        mpjpe = np.linalg.norm(
-            self.prediction - self.target,
-            axis=-1,
-        ).mean() * 1000
+        # Triangulation leaves joints seen in <2 views as NaN; score
+        # MPJPE over the joints that were actually recovered.
+        finite = np.isfinite(self.prediction).all(axis=-1) \
+            & np.isfinite(self.target).all(axis=-1)
+        mpjpe = (
+            np.linalg.norm(
+                self.prediction[finite] - self.target[finite],
+                axis=-1,
+            ).mean() * 1000
+            if finite.any() else float("nan")
+        )
 
         detection_rate = self.valid.mean() * 100
 
-        self.status.config(
-            text=(
-                f"{self.sequence_path.name} | "
-                f"{self.frame_count} frames | "
-                f"MPJPE: {mpjpe:.1f} mm | "
-                f"2D detection: {detection_rate:.1f}%"
-            )
+        status = (
+            f"{self.sequence_path.name} | "
+            f"{self.frame_count} frames | "
+            f"MPJPE: {mpjpe:.1f} mm | "
+            f"2D detection: {detection_rate:.1f}%"
         )
+        if self.triangulate and self.tri_ok is not None:
+            status += (
+                f" | Triangulation | "
+                f"joints recovered: {self.tri_ok.mean() * 100:.1f}%"
+            )
+
+        self.status.config(text=status)
 
         if self.show_3d_plot.get():
             self._initialize_plot()
@@ -2286,21 +2444,26 @@ class PoseViewer:
 
             return
 
-        if self.model is None or self.pose_model is None:
+        if self.pose_model is None or (
+            not self.triangulate and self.model is None
+        ):
 
             messagebox.showwarning(
                 "Models required",
-                "Both the 2D pose model and 3D model are required.",
+                "The 2D pose model is required"
+                + ("" if self.triangulate
+                    else " and a 3D model is required."),
             )
 
             return
 
-        if self.camera_k is None or self.camera_c2w is None:
+        if self.live_k is None or self.camera_c2w is None:
 
             messagebox.showwarning(
                 "Calibration required",
-                "Load a dataset sequence first. Live mode uses "
-                "its cameras.npz calibration.",
+                "Load a calibration first (python visualize.py "
+                "--calib rig/my_rig, or load a dataset sequence "
+                "as a fallback). Live mode uses its cameras.npz.",
             )
 
             return
@@ -2353,13 +2516,16 @@ class PoseViewer:
         self.live_prediction = None
 
         self.saved_prediction = self.prediction
-        # Most upright frame: largest nose-to-ankle span along one axis
-        body = self.joints3d[:, 0] - self.joints3d[:, [15, 16]].mean(axis=1)
-        upright = int(np.argmax(np.abs(body).max(axis=1)))
-
-        self.facing_c2w = make_facing_c2w(
-            self.joints3d, upright, self.camera_c2w
-        )
+        # Facing mode needs a reference sequence; without one, fall
+        # back to the calibrated cameras.
+        if self.joints3d is not None:
+            body = self.joints3d[:, 0] - self.joints3d[:, [15, 16]].mean(axis=1)
+            upright = int(np.argmax(np.abs(body).max(axis=1)))
+            self.facing_c2w = make_facing_c2w(
+                self.joints3d, upright, self.camera_c2w
+            )
+        else:
+            self.facing_c2w = self.camera_c2w
         # Open each unique camera only once.
         # Duplicate selections share the same capture object.
         try:
@@ -2532,12 +2698,20 @@ class PoseViewer:
 
                 panels.append(display)
 
-                camera_k[view] = self.camera_k
+                camera_k[view] = self.live_k[view]
 
                 continue
 
+            # Centre-crop to the calibration's 640x480 coordinates and
+            # undistort (no-op when the rig has no distortion model).
+            base_dist = (
+                self.live_dist[view] if self.live_dist is not None else None
+            )
+            base_img, base_k = undistort_to_base(
+                frame, self.live_k[view], base_dist)
+
             img, x0, y0, scale_x, scale_y = crop_camera_frame(
-                frame,
+                base_img,
                 self.live_crop_width,
                 self.live_crop_height,
                 self.live_grayscale.get(),
@@ -2545,7 +2719,7 @@ class PoseViewer:
 
             # Adjust the intrinsics for this crop and resize.
             camera_k[view] = adjust_intrinsics(
-                self.camera_k,
+                base_k,
                 x0,
                 y0,
                 scale_x,
@@ -2641,34 +2815,51 @@ class PoseViewer:
 
         if run_inference:
 
-            features = make_live_ray_features(
-                keypoints,
-                scores,
-                valid,
-                camera_k,
-                self.facing_c2w if self.live_facing.get() else self.camera_c2w,
-            )
+            if self.triangulate:
+                # Classical triangulation of this tick's 2D detections.
+                # Uses the real rig (camera_k was adjusted for the
+                # crop/undistort above); facing_c2w is a synthetic
+                # model-only trick and must not be used here.
+                points, _ok = triangulate_pose(
+                    keypoints[:, 0],
+                    scores[:, 0],
+                    valid[:, 0],
+                    camera_k,
+                    self.camera_c2w,
+                    threshold=self.threshold,
+                )
+                self.live_prediction = pelvis_center(points, _ok)
+            else:
+                features = make_live_ray_features(
+                    keypoints,
+                    scores,
+                    valid,
+                    camera_k,
+                    self.facing_c2w if (self.live_facing.get()
+                                         and self.facing_c2w is not None)
+                    else self.camera_c2w,
+                )
 
-            batch = torch.from_numpy(
-                np.ascontiguousarray(features)
-            ).to(
-                self.device,
-                non_blocking=True,
-            )
+                batch = torch.from_numpy(
+                    np.ascontiguousarray(features)
+                ).to(
+                    self.device,
+                    non_blocking=True,
+                )
 
-            with torch.inference_mode():
+                with torch.inference_mode():
 
-                prediction = self.model(batch)
+                    prediction = self.model(batch)
 
-            self.live_prediction = (
-                prediction[0]
-                .detach()
-                .cpu()
-                .numpy()
-            )
+                self.live_prediction = (
+                    prediction[0]
+                    .detach()
+                    .cpu()
+                    .numpy()
+                )
 
-            del batch
-            del prediction
+                del batch
+                del prediction
 
         # -----------------------------------------------------
         # Display camera images
@@ -2754,6 +2945,13 @@ def main():
     )
 
     parser.add_argument(
+        "--calib",
+        default=None,
+        help="Calibration folder (cameras.npz) for live mode, "
+             "e.g. rig/my_rig. Independent of --data.",
+    )
+
+    parser.add_argument(
         "--checkpoint",
         default="checkpoints/best_model.pth",
     )
@@ -2800,6 +2998,14 @@ def main():
         default=60,
     )
 
+    parser.add_argument(
+        "--triangulate",
+        action="store_true",
+        help="Skip the trained 3D model; recover 3D joints by "
+             "classical triangulation of the 2D detections using the "
+             "camera calibration. No checkpoint is loaded.",
+    )
+
     args = parser.parse_args()
 
     root = tk.Tk()
@@ -2823,9 +3029,22 @@ def main():
         batch_size=args.batch_size,
         max_frames=args.max_frames,
         image_cache_size=args.image_cache,
+        calib_path=args.calib,
+        triangulate=args.triangulate,
     )
 
-    if (data_path / "cameras.npz").exists():
+    def has_view_images(folder: Path) -> bool:
+        return any(
+            d.is_dir() and d.name.startswith("view")
+            and any(d.glob("*.png"))
+            for d in folder.iterdir()
+        ) if folder.is_dir() else False
+
+    if (data_path / "cameras.npz").exists() and not has_view_images(data_path):
+        # Calibration-only folder (e.g. rig/my_rig): use it as the live
+        # calibration instead of running an empty sequence load.
+        app.load_calibration(data_path)
+    elif (data_path / "cameras.npz").exists():
 
         app._set_sequence_names(
             [data_path.name]

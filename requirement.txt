@@ -1,3 +1,19 @@
+# Install PyTorch with CUDA first (GPU build), then the rest:
+#   pip install torch --index-url https://download.pytorch.org/whl/cu124
+#   pip install -r requirement.txt
+# (plain `torch` from PyPI is CPU-only; the index above gives the CUDA build.
+#  Adjust cu124 to match your server's CUDA version.)
+torch
+
 rtmlib
 onnxruntime-gpu[cuda,cudnn]
 opencv-python==4.10.0.84  # GUI build (not opencv-python-headless) so cv2.imshow works
+numpy
+Pillow
+PyOpenGL
+pyopengltk
+pytest  # only needed for tests/
+
+# Not pip-installable:
+#   bpy / mathutils  -> Blender's own Python (render_dataset.py, check_addon.py)
+#   tkinter          -> ships with Python on Windows; on Linux: sudo apt install python3-tk
